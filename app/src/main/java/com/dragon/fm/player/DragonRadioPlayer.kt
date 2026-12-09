@@ -106,7 +106,7 @@ class DragonRadioPlayer(private val context: Context) {
     // 加大缓冲，缓解 HLS 直播卡顿（电台音频码率低，内存占用可控）
     private val loadControl = DefaultLoadControl.Builder()
         .setBufferDurationsMs(
-            if (useLargeBuffer) 20000 else 8000,    // minBufferMs：始终保持 8~20 秒待播数据
+            if (useLargeBuffer) 30000 else 15000,   // minBufferMs：始终保持 15~30 秒待播数据
             if (useLargeBuffer) 180000 else 60000,  // maxBufferMs
             if (useLargeBuffer) 2000 else if (fastStart) 250 else 1500, // 起播阈值
             if (useLargeBuffer) 8000 else 4000      // 重缓冲后继续播放阈值

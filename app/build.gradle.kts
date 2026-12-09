@@ -26,8 +26,8 @@ android {
         applicationId = "com.dragon.fm"
         minSdk = 26
         targetSdk = 34
-        versionCode = project.findProperty("versionCode")?.toString()?.toIntOrNull() ?: 26120924
-        versionName = project.findProperty("versionName")?.toString() ?: "1.0.13"
+        versionCode = project.findProperty("versionCode")?.toString()?.toIntOrNull() ?: 26121001
+        versionName = project.findProperty("versionName")?.toString() ?: "1.0.14"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
