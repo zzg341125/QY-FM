@@ -62,6 +62,14 @@ class GitHubReleaseParserTest {
                 currentCode = 26110809,
             )
         )
+        assertTrue(
+            GitHubReleaseParser.isNewer(
+                candidateName = "1.0.10",
+                candidateCode = 26120921,
+                currentName = "1.0.9",
+                currentCode = 26111307,
+            )
+        )
         assertFalse(
             GitHubReleaseParser.isNewer(
                 candidateName = "1.0.1",

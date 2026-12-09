@@ -11,6 +11,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
@@ -34,6 +35,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import com.dragon.fm.data.local.BluetoothBindingsStore
 import com.dragon.fm.data.model.PlaybackStatus
 import com.dragon.fm.data.model.PlayerState
 import com.dragon.fm.data.model.RadioStation
@@ -54,6 +56,8 @@ import java.util.concurrent.TimeUnit
 class DragonRadioPlayer(private val context: Context) {
 
     private val scope = CoroutineScope(Dispatchers.Main + Job())
+    private val preferences: SharedPreferences =
+        context.getSharedPreferences("dragon_fm_prefs", Context.MODE_PRIVATE)
 
     // High performance OkHttpClient with warm connection pool, resilient timeouts, and auto-redirect caching
     private val okHttpClient = OkHttpClient.Builder()
@@ -104,7 +108,7 @@ class DragonRadioPlayer(private val context: Context) {
         .setBufferDurationsMs(
             if (useLargeBuffer) 20000 else 8000,    // minBufferMs：始终保持 8~20 秒待播数据
             if (useLargeBuffer) 180000 else 60000,  // maxBufferMs
-            if (useLargeBuffer) 2000 else if (fastStart) 500 else 1500, // 起播阈值
+            if (useLargeBuffer) 2000 else if (fastStart) 250 else 1500, // 起播阈值
             if (useLargeBuffer) 8000 else 4000      // 重缓冲后继续播放阈值
         )
         .setPrioritizeTimeOverSizeThresholds(true)
@@ -150,13 +154,20 @@ class DragonRadioPlayer(private val context: Context) {
     /** 拔出耳机 / 断开蓝牙时，根据设置决定是否自动暂停 */
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(receiverContext: Context?, intent: Intent?) {
-            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && pauseOnHeadsetUnplug) {
+            if (intent?.action != AudioManager.ACTION_AUDIO_BECOMING_NOISY) return
+            val activeBluetoothDevices = bluetoothOutputDevices()
+            val shouldPause = if (activeBluetoothDevices.isNotEmpty()) {
+                pauseOnBluetoothDisconnect
+            } else {
+                pauseOnHeadsetUnplug
+            }
+            if (shouldPause) {
                 lastAudioBecomingNoisyAtMs = SystemClock.elapsedRealtime()
-                val activeBluetoothDevices = bluetoothOutputDevices()
                 if (activeBluetoothDevices.isNotEmpty()) {
                     bluetoothResumePolicy.rememberDisconnected(
                         activeBluetoothDevices.map { it.toResumeDevice() },
-                        lastAudioBecomingNoisyAtMs
+                        lastAudioBecomingNoisyAtMs,
+                        bluetoothResumeWindowMs
                     )
                     ensureBluetoothReconnectMonitor()
                 }
@@ -167,7 +178,7 @@ class DragonRadioPlayer(private val context: Context) {
 
     private val bluetoothProfileReceiver = object : BroadcastReceiver() {
         override fun onReceive(receiverContext: Context?, intent: Intent?) {
-            if (!pauseOnHeadsetUnplug || intent == null) return
+            if (!pauseOnBluetoothDisconnect || intent == null) return
             val device = intent.bluetoothDeviceExtra() ?: return
             val aclConnected = intent.action == BluetoothDevice.ACTION_ACL_CONNECTED
             val aclDisconnected = intent.action == BluetoothDevice.ACTION_ACL_DISCONNECTED
@@ -332,6 +343,15 @@ class DragonRadioPlayer(private val context: Context) {
         }
     }
 
+    private fun BluetoothAudioDevice.bindingId(): String {
+        return when {
+            address.isNotBlank() -> address
+            productName.isNotBlank() -> "name:$productName"
+            id >= 0 -> "id:$id"
+            else -> "type:$type"
+        }
+    }
+
     private fun isPlaybackActive(): Boolean {
         return exoPlayer.playWhenReady || _playerState.value.status == PlaybackStatus.PLAYING
     }
@@ -367,7 +387,7 @@ class DragonRadioPlayer(private val context: Context) {
                 delay(pollDelayMs)
                 firstPoll = false
 
-                if (!pauseOnHeadsetUnplug) {
+                if (!pauseOnBluetoothDisconnect || !autoResumeOnBluetoothReconnect) {
                     clearBluetoothResume()
                     DragonMediaSessionService.requestNotificationUpdate()
                     return@launch
@@ -386,9 +406,11 @@ class DragonRadioPlayer(private val context: Context) {
                     bluetoothRouteGapSeen &&
                     bluetoothResumePolicy.consumeRouteRecovery(SystemClock.elapsedRealtime())
                 ) {
-                    Log.i(TAG, "[Bluetooth] 兼容路由状态恢复，自动继续播放")
-                    play()
-                    return@launch
+                    if (autoResumeOnBluetoothReconnect) {
+                        Log.i(TAG, "[Bluetooth] 兼容路由状态恢复，自动继续播放")
+                        play()
+                        return@launch
+                    }
                 }
             }
             clearBluetoothResume()
@@ -409,21 +431,27 @@ class DragonRadioPlayer(private val context: Context) {
         removedDevices: Collection<BluetoothAudioDevice>,
         nowMs: Long = SystemClock.elapsedRealtime(),
     ) {
-        if (!pauseOnHeadsetUnplug || removedDevices.isEmpty()) return
+        if (!pauseOnBluetoothDisconnect || removedDevices.isEmpty()) return
         if (isPlaybackActive()) {
             Log.i(TAG, "[Bluetooth] 蓝牙音频输出断开，自动暂停")
-            bluetoothResumePolicy.rememberDisconnected(removedDevices, nowMs)
+            if (autoResumeOnBluetoothReconnect) {
+                bluetoothResumePolicy.rememberDisconnected(removedDevices, nowMs, bluetoothResumeWindowMs)
                 ensureBluetoothReconnectMonitor()
+            } else {
+                clearBluetoothResume()
+            }
             pauseInternal(clearBluetoothResume = false)
                 DragonMediaSessionService.requestNotificationUpdate()
         } else {
-            // ACTION_AUDIO_BECOMING_NOISY may arrive first and pause playback.
-            if (nowMs - lastAudioBecomingNoisyAtMs <= NOISY_CALLBACK_COALESCE_MS) {
-                bluetoothResumePolicy.rememberDisconnected(removedDevices, nowMs)
-            } else {
-                bluetoothResumePolicy.mergeDisconnected(removedDevices, nowMs)
-            }
+            if (autoResumeOnBluetoothReconnect) {
+                // ACTION_AUDIO_BECOMING_NOISY may arrive first and pause playback.
+                if (nowMs - lastAudioBecomingNoisyAtMs <= NOISY_CALLBACK_COALESCE_MS) {
+                    bluetoothResumePolicy.rememberDisconnected(removedDevices, nowMs, bluetoothResumeWindowMs)
+                } else {
+                    bluetoothResumePolicy.mergeDisconnected(removedDevices, nowMs)
+                }
                 ensureBluetoothReconnectMonitor()
+            }
             DragonMediaSessionService.requestNotificationUpdate()
         }
     }
@@ -432,16 +460,34 @@ class DragonRadioPlayer(private val context: Context) {
         addedDevices: Collection<BluetoothAudioDevice>,
         nowMs: Long = SystemClock.elapsedRealtime(),
     ): Boolean {
-        if (!pauseOnHeadsetUnplug) {
-            clearBluetoothResume()
-            return false
-        }
         if (addedDevices.isEmpty()) return false
-        val shouldResume = bluetoothResumePolicy.consumeReconnect(addedDevices, nowMs)
-        if (!shouldResume) return false
-        Log.i(TAG, "[Bluetooth] 蓝牙已重新连接，自动继续播放")
-        play()
-        return true
+        addedDevices.forEach { device ->
+            BluetoothBindingsStore.remember(
+                preferences,
+                device.bindingId(),
+                device.productName
+            )
+        }
+        val shouldResume = autoResumeOnBluetoothReconnect &&
+            bluetoothResumePolicy.consumeReconnect(addedDevices, nowMs)
+        if (shouldResume) {
+            Log.i(TAG, "[Bluetooth] 蓝牙已重新连接，自动继续播放")
+            play()
+            return true
+        }
+        val boundAutoPlay = autoPlayOnBluetoothConnect && addedDevices.any { device ->
+            BluetoothBindingsStore.shouldAutoPlay(preferences, device.bindingId())
+        }
+        if (boundAutoPlay) {
+            Log.i(TAG, "[Bluetooth] 已绑定设备连接，自动启动收音机")
+            if (_playerState.value.currentStation != null) {
+                play()
+            } else {
+                onBoundBluetoothAutoPlayRequest?.invoke()
+            }
+            return true
+        }
+        return false
     }
 
     private val audioDeviceCallback = object : AudioDeviceCallback() {
@@ -496,6 +542,13 @@ class DragonRadioPlayer(private val context: Context) {
             )
         } catch (_: Exception) {
             // Ignore registration failures on restricted ROMs
+        }
+        currentBluetoothResumeDevices().forEach { device ->
+            BluetoothBindingsStore.remember(
+                preferences,
+                device.bindingId(),
+                device.productName
+            )
         }
     }
 
@@ -708,6 +761,21 @@ class DragonRadioPlayer(private val context: Context) {
 
         /** 拔出耳机 / 蓝牙断开时是否自动暂停（实时生效） */
         var pauseOnHeadsetUnplug: Boolean = true
+
+        /** 蓝牙音频断开时是否立即停止（实时生效） */
+        var pauseOnBluetoothDisconnect: Boolean = true
+
+        /** 同一蓝牙设备重连后是否自动续播 */
+        var autoResumeOnBluetoothReconnect: Boolean = true
+
+        /** 蓝牙续播窗口，实时生效 */
+        var bluetoothResumeWindowMs: Long = 120L * 60L * 1_000L
+
+        /** 已绑定设备连接后的自动播放总开关 */
+        var autoPlayOnBluetoothConnect: Boolean = true
+
+        /** 当前进程没有活动电台时，由 ViewModel 启动记忆电台 */
+        var onBoundBluetoothAutoPlayRequest: (() -> Unit)? = null
     }
 
     /**
@@ -720,8 +788,9 @@ class DragonRadioPlayer(private val context: Context) {
         warmUpJob?.cancel()
         warmUpJob = scope.launch(Dispatchers.IO) {
             delay(500L) // Debounce rapid swiping to conserve bandwidth for active stream
-            for (st in stations) {
+            for (rawStation in stations) {
                 try {
+                    val st = RadioStreamOptimizer.optimize(rawStation)
                     val rawUrl = st.playUrl
                     if (rawUrl.isBlank()) continue
                     val uri = Uri.parse(rawUrl)
@@ -770,7 +839,7 @@ class DragonRadioPlayer(private val context: Context) {
                         }
                     }
                 } catch (e: Exception) {
-                    Log.d(TAG, "[PreResolve] Pre-warm failed for ${st.name}: ${e.message}")
+                    Log.d(TAG, "[PreResolve] Pre-warm failed for ${rawStation.name}: ${e.message}")
                 }
             }
         }
@@ -837,7 +906,8 @@ class DragonRadioPlayer(private val context: Context) {
         }
     }
 
-    fun playStation(station: RadioStation, isRetry: Boolean = false) {
+    fun playStation(inputStation: RadioStation, isRetry: Boolean = false) {
+        val station = RadioStreamOptimizer.optimize(inputStation)
         retryJob?.cancel()
         retryJob = null
         timeoutWatchdogJob?.cancel()
@@ -928,7 +998,8 @@ class DragonRadioPlayer(private val context: Context) {
         return builder.build()
     }
 
-    fun prepareStation(station: RadioStation) {
+    fun prepareStation(inputStation: RadioStation) {
+        val station = RadioStreamOptimizer.optimize(inputStation)
         clearBluetoothResume()
         retryJob?.cancel()
         retryJob = null

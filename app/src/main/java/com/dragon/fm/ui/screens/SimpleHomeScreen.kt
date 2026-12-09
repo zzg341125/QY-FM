@@ -14,7 +14,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -28,9 +27,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -62,11 +63,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
-import androidx.compose.material3.SwipeToDismissBox
-import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -98,6 +96,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.IntOffset
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.dragon.fm.MainActivity
@@ -107,7 +106,11 @@ import com.dragon.fm.data.model.RadioStation
 import com.dragon.fm.ui.theme.ThemePreset
 import com.dragon.fm.ui.viewmodel.MainViewModel
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * 极简版主界面：电台播放列表 + 添加电台 + 设置入口 + 底部正在播放条。
@@ -124,6 +127,7 @@ fun SimpleHomeScreen(viewModel: MainViewModel) {
     val iconVersion by viewModel.iconRefreshVersion.collectAsState()
     val sleepRemaining by viewModel.sleepTimerSeconds.collectAsState()
     val selectedSleepMinutes by viewModel.selectedSleepMinutes.collectAsState()
+    val sleepEndAt by viewModel.sleepTimer.endAtMillis.collectAsState()
 
     val preset = remember(themeId) { ThemePreset.fromId(themeId) }
     val colors = remember(preset) { simpleColors(preset) }
@@ -165,18 +169,6 @@ fun SimpleHomeScreen(viewModel: MainViewModel) {
 
     val currentStation = playerState.currentStation
     val currentId = currentStation?.id
-
-    // 长按底部播放条：15 → 30 → 45 → 60 → 关闭 循环切换
-    fun cycleSleepTimer() {
-        val next = when (selectedSleepMinutes) {
-            15 -> 30
-            30 -> 45
-            45 -> 60
-            60 -> 0
-            else -> 15
-        }
-        viewModel.setSleepTimer(next)
-    }
 
     Column(
         modifier = Modifier
@@ -245,10 +237,11 @@ fun SimpleHomeScreen(viewModel: MainViewModel) {
                             else viewModel.playStationAtIndex(index)
                         },
                         onLongPress = {
-                            if (editStationEnabled) {
-                                editingStation = if (isEditing) null else station
+                            if (station.id == currentId) {
+                                expandedPlayer = !expandedPlayer
                             }
                         },
+                        onRequestEdit = { editingStation = station },
                         onRequestDelete = { removingStation = station },
                         onDragStart = {
                             draggingStationId = station.id
@@ -347,32 +340,29 @@ fun SimpleHomeScreen(viewModel: MainViewModel) {
             val nowTitle = playerState.nowPlayingTitle.ifBlank { currentStation?.currentProgram.orEmpty() }
             val nowIsPlaying = playerState.status == PlaybackStatus.PLAYING
 
-            val sleepLabel = if (sleepRemaining != null && (selectedSleepMinutes ?: 0) > 0) {
-                "${selectedSleepMinutes} 分"
-            } else null
-
             if (expandedPlayer) {
-                ExpandedSleepCard(
-                    station = nowStation,
-                    title = nowTitle,
+                SleepTimerPanel(
                     colors = colors,
-                    sleepLabel = sleepLabel,
-                    onCycleSleep = { cycleSleepTimer() },
+                    selectedMinutes = selectedSleepMinutes,
+                    endAtMillis = sleepEndAt,
+                    onSelect = { minutes ->
+                        viewModel.setSleepTimer(minutes)
+                        expandedPlayer = false
+                    },
                     onCollapse = { expandedPlayer = false }
                 )
-            } else {
-                SimpleNowPlayingBar(
-                    station = nowStation,
-                    title = nowTitle,
-                    isPlaying = nowIsPlaying,
-                    colors = colors,
-                    transparent = transparentUi,
-                    sleepRemaining = sleepRemaining,
-                    sleepLabel = null,
-                    onTogglePlay = { viewModel.togglePlayPause() },
-                    onLongPress = { expandedPlayer = true }
-                )
             }
+            SimpleNowPlayingBar(
+                station = nowStation,
+                title = nowTitle,
+                isPlaying = nowIsPlaying,
+                colors = colors,
+                transparent = transparentUi,
+                sleepRemaining = sleepRemaining,
+                sleepLabel = null,
+                onTogglePlay = { viewModel.togglePlayPause() },
+                onLongPress = { expandedPlayer = !expandedPlayer }
+            )
         }
     }
 
@@ -411,12 +401,15 @@ private fun HomeStationRow(
     editEnabled: Boolean,
     onPlay: () -> Unit,
     onLongPress: () -> Unit,
+    onRequestEdit: () -> Unit,
     onRequestDelete: () -> Unit,
     onDragStart: () -> Unit,
     onDrag: (Float) -> Unit,
     onDragEnd: () -> Unit
 ) {
     val context = LocalContext.current
+    val actionWidthPx = with(LocalDensity.current) { 132.dp.toPx() }
+    var swipeOffset by remember(station.id) { mutableFloatStateOf(0f) }
     val iconModel = remember(station.favicon) { stationIconModel(station.favicon) }
     val iconRequest = remember(iconModel, iconVersion) {
         ImageRequest.Builder(context)
@@ -434,41 +427,79 @@ private fun HomeStationRow(
                 .fillMaxWidth()
                 .height(100.dp)
                 .background(colors.background)
-                .pointerInput(station.id, clickToPlay, editEnabled) {
+                .pointerInput(station.id, clickToPlay, editEnabled, isCurrent) {
                     // 播放按钮区域（行尾约 76dp）交给按钮自身处理，避免点击重复触发
                     val buttonZoneStart = size.width - 76.dp.toPx()
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         if (down.position.x >= buttonZoneStart) return@awaitEachGesture
-                        val longPress = awaitLongPressOrCancellation(down.id)
-                        if (longPress == null) {
-                            val stillPressed = currentEvent.changes
-                                .any { it.id == down.id && it.pressed }
-                            if (!stillPressed && clickToPlay) onPlay()
-                            return@awaitEachGesture
-                        }
-                        if (!editEnabled) return@awaitEachGesture
-                        // 长按后：原地松手 = 编辑；移动 = 拖动排序
-                        var dragging = false
-                        var accumulated = 0f
+                        val startSwipeOffset = swipeOffset
+                        var totalX = 0f
+                        var totalY = 0f
+                        var longPressTriggered = false
+                        var swipeMode = false
+                        var dragMode = false
                         while (true) {
                             val event = awaitPointerEvent()
                             val change = event.changes.firstOrNull { it.id == down.id } ?: break
                             if (!change.pressed) {
-                                if (dragging) onDragEnd() else onLongPress()
+                                when {
+                                    swipeMode -> {
+                                        swipeOffset = if (swipeOffset <= -actionWidthPx / 2f) {
+                                            -actionWidthPx
+                                        } else {
+                                            0f
+                                        }
+                                    }
+                                    dragMode -> onDragEnd()
+                                    longPressTriggered && isCurrent -> onLongPress()
+                                    !longPressTriggered &&
+                                        abs(totalX) < viewConfiguration.touchSlop &&
+                                        abs(totalY) < viewConfiguration.touchSlop -> {
+                                        if (startSwipeOffset < 0f) {
+                                            swipeOffset = 0f
+                                        } else if (clickToPlay) {
+                                            onPlay()
+                                        }
+                                    }
+                                }
                                 break
                             }
+                            totalX = change.position.x - down.position.x
+                            totalY = change.position.y - down.position.y
                             val dy = change.position.y - change.previousPosition.y
-                            if (!dragging) {
-                                accumulated += dy
-                                if (abs(accumulated) > viewConfiguration.touchSlop) {
-                                    dragging = true
+                            if (swipeMode) {
+                                swipeOffset = (startSwipeOffset + totalX)
+                                    .coerceIn(-actionWidthPx, 0f)
+                                change.consume()
+                            } else if (dragMode) {
+                                if (dy != 0f) onDrag(dy)
+                                change.consume()
+                            } else {
+                                val horizontalIntent = abs(totalX) > viewConfiguration.touchSlop &&
+                                    abs(totalX) > abs(totalY)
+                                if (editEnabled && horizontalIntent) {
+                                    swipeMode = true
+                                    swipeOffset = (startSwipeOffset + totalX)
+                                        .coerceIn(-actionWidthPx, 0f)
+                                    change.consume()
+                                } else if (
+                                    !longPressTriggered &&
+                                    (editEnabled || isCurrent) &&
+                                    event.changes.first().uptimeMillis - down.uptimeMillis >=
+                                    viewConfiguration.longPressTimeoutMillis
+                                ) {
+                                    longPressTriggered = true
+                                } else if (
+                                    longPressTriggered &&
+                                    editEnabled &&
+                                    abs(totalY) > viewConfiguration.touchSlop
+                                ) {
+                                    dragMode = true
                                     onDragStart()
+                                    if (dy != 0f) onDrag(dy)
                                     change.consume()
                                 }
-                            } else if (dy != 0f) {
-                                onDrag(dy)
-                                change.consume()
                             }
                         }
                     }
@@ -500,11 +531,15 @@ private fun HomeStationRow(
             Box(
                 modifier = Modifier
                     .size(44.dp)
-                    .clip(CircleShape)
-                    .border(1.2.dp, if (isCurrent) colors.playButton else colors.outline, CircleShape)
                     .combinedClickable(
-                        onClick = onPlay,
-                        onLongClick = onLongPress
+                        onClick = {
+                            swipeOffset = 0f
+                            onPlay()
+                        },
+                        onLongClick = {
+                            swipeOffset = 0f
+                            if (isCurrent) onLongPress()
+                        }
                     ),
                 contentAlignment = Alignment.Center
             ) {
@@ -521,38 +556,58 @@ private fun HomeStationRow(
         }
     }
 
-    if (editEnabled) {
-        val dismissState = rememberSwipeToDismissBoxState(
-            confirmValueChange = { value ->
-                if (value == SwipeToDismissBoxValue.EndToStart) onRequestDelete()
-                false
-            }
-        )
-        SwipeToDismissBox(
-            state = dismissState,
-            enableDismissFromStartToEnd = false,
-            backgroundContent = {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(100.dp)
+            .clipToBounds()
+    ) {
+        if (editEnabled) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(132.dp)
+                    .fillMaxHeight()
+                    .padding(horizontal = 3.dp, vertical = 18.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color(0xFFE9B7B3)),
-                    contentAlignment = Alignment.CenterEnd
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(colors.fieldBg)
+                        .clickable {
+                            swipeOffset = 0f
+                            onRequestEdit()
+                        },
+                    contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.RemoveCircle,
-                        contentDescription = "删除电台",
-                        tint = Color(0xFFB3261E),
-                        modifier = Modifier
-                            .padding(end = 28.dp)
-                            .size(26.dp)
-                    )
+                    Text("编辑", color = colors.playButton, fontSize = 14.sp)
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFFF5D7D4))
+                        .clickable {
+                            swipeOffset = 0f
+                            onRequestDelete()
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("删除", color = Color(0xFFB3261E), fontSize = 14.sp)
                 }
             }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .offset { IntOffset(swipeOffset.roundToInt(), 0) }
         ) {
             rowContent()
         }
-    } else {
-        rowContent()
     }
 }
 
@@ -831,7 +886,6 @@ private fun SleepTimerDialog(
     colors: SimpleColors,
     remainingSeconds: Int?,
     selectedMinutes: Int?,
-    onEditStation: (() -> Unit)? = null,
     onSelect: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -859,22 +913,12 @@ private fun SleepTimerDialog(
         },
         text = {
             Column(modifier = Modifier.fillMaxWidth()) {
-                if (onEditStation != null) {
-                    SleepOptionRow(
-                        text = "编辑此电台",
-                        selected = false,
-                        colors = colors,
-                        onClick = onEditStation
-                    )
-                }
-                if (remainingSeconds != null) {
-                    SleepOptionRow(
-                        text = "关闭定时",
-                        selected = false,
-                        colors = colors,
-                        onClick = { onSelect(0) }
-                    )
-                }
+                SleepOptionRow(
+                    text = "关闭",
+                    selected = (selectedMinutes ?: 0) == 0,
+                    colors = colors,
+                    onClick = { onSelect(0) }
+                )
                 listOf(15, 30, 45, 60).forEach { minutes ->
                     SleepOptionRow(
                         text = "$minutes 分钟",
@@ -1089,104 +1133,101 @@ private fun UnderlinedTextField(
     )
 }
 
-/** 长按底部播放条展开：只保留睡眠定时，大按钮循环切换 15→30→45→60→关闭 */
+/** 长按正在播放条后在它上方展开；再次长按播放条可收回。 */
 @Composable
-private fun ExpandedSleepCard(
-    station: RadioStation?,
-    title: String,
+private fun SleepTimerPanel(
     colors: SimpleColors,
-    sleepLabel: String?,
-    onCycleSleep: () -> Unit,
+    selectedMinutes: Int?,
+    endAtMillis: Long?,
+    onSelect: (Int) -> Unit,
     onCollapse: () -> Unit
 ) {
-    val context = LocalContext.current
-    val iconModel = remember(station?.favicon) { stationIconModel(station?.favicon) }
-    val iconRequest = remember(iconModel) {
-        ImageRequest.Builder(context)
-            .data(iconModel)
-            .crossfade(true)
-            .build()
-    }
-    val stationName = station?.name ?: "暂未选择电台"
-    val displayTitle = title.ifBlank { stationName }
-
     Surface(
         shape = RoundedCornerShape(26.dp),
         color = colors.nowPlayingBg,
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 8.dp)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(onClick = onCollapse)
-                .padding(horizontal = 16.dp, vertical = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                AsyncImage(
-                    model = iconRequest,
-                    contentDescription = stationName,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .size(52.dp)
-                        .clip(CircleShape)
-                        .background(if (colors.isDark) Color(0xFF2A2C31) else Color.White)
+                Text(
+                    text = "睡眠定时",
+                    color = colors.playButton,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Bold
                 )
-                Spacer(modifier = Modifier.width(14.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = displayTitle,
-                        color = colors.playButton,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = stationName,
-                        color = colors.playButton.copy(alpha = 0.85f),
-                        fontSize = 14.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                Spacer(modifier = Modifier.weight(1f))
+                Text(
+                    text = "收起",
+                    color = colors.textSecondary,
+                    fontSize = 13.sp,
+                    modifier = Modifier.clickable(onClick = onCollapse)
+                )
             }
-
-            Spacer(modifier = Modifier.height(18.dp))
-            Box(
-                modifier = Modifier
-                    .size(96.dp)
-                    .clip(CircleShape)
-                    .background(colors.playButton)
-                    .clickable(onClick = onCycleSleep),
-                contentAlignment = Alignment.Center
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.Bedtime,
-                    contentDescription = "睡眠定时",
-                    tint = Color.White,
-                    modifier = Modifier.size(40.dp)
+                SleepTimerOption("关闭", 0, selectedMinutes, colors, onSelect)
+                SleepTimerOption("15 分", 15, selectedMinutes, colors, onSelect)
+                SleepTimerOption("30 分", 30, selectedMinutes, colors, onSelect)
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SleepTimerOption("45 分", 45, selectedMinutes, colors, onSelect)
+                SleepTimerOption("60 分", 60, selectedMinutes, colors, onSelect)
+            }
+            if (endAtMillis != null) {
+                Text(
+                    text = "将于 ${
+                        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(endAtMillis))
+                    } 停止播放",
+                    color = colors.playButton,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.fillMaxWidth(),
+                    textAlign = TextAlign.Center
                 )
             }
-            Spacer(modifier = Modifier.height(12.dp))
-            Text(
-                text = sleepLabel ?: "睡眠定时",
-                color = colors.playButton,
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "点击按钮切换：15 分 → 30 分 → 45 分 → 60 分 → 关闭",
-                color = colors.playButton.copy(alpha = 0.75f),
-                fontSize = 12.sp,
-                textAlign = TextAlign.Center
-            )
         }
+    }
+}
+
+@Composable
+private fun androidx.compose.foundation.layout.RowScope.SleepTimerOption(
+    label: String,
+    minutes: Int,
+    selectedMinutes: Int?,
+    colors: SimpleColors,
+    onSelect: (Int) -> Unit
+) {
+    val selected = (selectedMinutes ?: 0) == minutes
+    Box(
+        modifier = Modifier
+            .weight(1f)
+            .height(44.dp)
+            .clip(RoundedCornerShape(22.dp))
+            .background(if (selected) colors.playButton else colors.fieldBg)
+            .clickable { onSelect(minutes) },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = if (selected) Color.White else colors.textPrimary,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Medium
+        )
     }
 }
 

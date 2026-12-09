@@ -17,12 +17,16 @@ class SleepTimerManager(private val onTimerExpired: () -> Unit) {
     private val _remainingSeconds = MutableStateFlow<Int?>(null)
     val remainingSeconds: StateFlow<Int?> = _remainingSeconds.asStateFlow()
 
+    private val _endAtMillis = MutableStateFlow<Long?>(null)
+    val endAtMillis: StateFlow<Long?> = _endAtMillis.asStateFlow()
+
     private val _selectedMinutes = MutableStateFlow<Int?>(null)
     val selectedMinutes: StateFlow<Int?> = _selectedMinutes.asStateFlow()
 
     fun startTimer(minutes: Int) {
         cancelTimer()
         _selectedMinutes.value = minutes
+        _endAtMillis.value = System.currentTimeMillis() + minutes * 60_000L
         val totalSec = minutes * 60
         _remainingSeconds.value = totalSec
 
@@ -35,6 +39,7 @@ class SleepTimerManager(private val onTimerExpired: () -> Unit) {
             }
             _remainingSeconds.value = null
             _selectedMinutes.value = null
+            _endAtMillis.value = null
             onTimerExpired()
         }
     }
@@ -44,6 +49,7 @@ class SleepTimerManager(private val onTimerExpired: () -> Unit) {
         timerJob = null
         _remainingSeconds.value = null
         _selectedMinutes.value = null
+        _endAtMillis.value = null
     }
 
     fun isRunning(): Boolean = timerJob != null && timerJob?.isActive == true

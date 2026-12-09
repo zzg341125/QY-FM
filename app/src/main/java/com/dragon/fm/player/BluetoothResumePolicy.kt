@@ -20,6 +20,7 @@ internal class BluetoothResumePolicy {
     fun rememberDisconnected(
         devices: Collection<BluetoothAudioDevice>,
         nowMs: Long,
+        windowMs: Long = RESUME_WINDOW_MS,
     ) {
         val knownDevices = devices.filter { it.id >= 0 }.toSet()
         if (knownDevices.isEmpty()) {
@@ -27,7 +28,7 @@ internal class BluetoothResumePolicy {
             return
         }
         disconnectedDevices = knownDevices
-        expiresAtMs = nowMs + RESUME_WINDOW_MS
+        expiresAtMs = nowMs + windowMs.coerceAtLeast(60_000L)
     }
 
     fun mergeDisconnected(

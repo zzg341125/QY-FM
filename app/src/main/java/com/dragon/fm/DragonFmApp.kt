@@ -41,6 +41,14 @@ class DragonFmApp : Application() {
         DragonRadioPlayer.useLargeBuffer = prefs.getBoolean("pref_large_buffer", false)
         DragonRadioPlayer.fastStart = prefs.getBoolean("pref_fast_start", true)
         DragonRadioPlayer.pauseOnHeadsetUnplug = prefs.getBoolean("pref_pause_on_unplug", true)
+        DragonRadioPlayer.pauseOnBluetoothDisconnect =
+            prefs.getBoolean("pref_pause_on_bluetooth_disconnect", true)
+        DragonRadioPlayer.autoResumeOnBluetoothReconnect =
+            prefs.getBoolean("pref_auto_resume_bluetooth", true)
+        DragonRadioPlayer.autoPlayOnBluetoothConnect =
+            prefs.getBoolean("pref_auto_play_on_bluetooth_connect", true)
+        DragonRadioPlayer.bluetoothResumeWindowMs =
+            prefs.getInt("pref_bluetooth_resume_window_minutes", 120).coerceIn(5, 1440) * 60_000L
 
         radioPlayer = DragonRadioPlayer(this)
         favoritesRepository = FavoritesRepository(this)

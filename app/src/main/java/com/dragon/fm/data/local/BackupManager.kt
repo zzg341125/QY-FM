@@ -35,7 +35,14 @@ object BackupManager {
         "pref_fast_start",
         "pref_large_buffer",
         "pref_pause_on_unplug",
+        "pref_pause_on_bluetooth_disconnect",
+        "pref_auto_resume_bluetooth",
+        "pref_auto_play_on_bluetooth_connect",
+        "pref_bluetooth_resume_window_minutes",
+        "pref_bluetooth_bindings",
+        "pref_bluetooth_pending_binding",
         "pref_auto_update_enabled",
+        "pref_last_station_id",
         "pref_webdav_url",
         "pref_webdav_user",
         "pref_webdav_file"
@@ -56,6 +63,7 @@ object BackupManager {
         val outFile = File(outDir, "quyang_backup.zip")
 
         val logoEntries = linkedMapOf<String, String>() // 本地路径 -> zip 内路径
+        val stationLogoEntries = linkedMapOf<String, String>() // 电台 ID -> zip 内路径
         val backupStations = stations.mapIndexed { index, station ->
             val favicon = station.favicon
             if (!favicon.isNullOrBlank() && favicon.startsWith("/")) {
@@ -64,6 +72,7 @@ object BackupManager {
                     val entryName = logoEntries.getOrPut(favicon) {
                         "logos/${index}_${logoFile.name}"
                     }
+                    stationLogoEntries[station.id] = entryName
                     station.copy(favicon = "logo:${entryName.removePrefix("logos/")}")
                 } else {
                     station
@@ -83,8 +92,10 @@ object BackupManager {
             }.toString())
 
             putText(zos, "playlist.json", json.encodeToString(backupStations))
-            putText(zos, "playlist.m3u", M3uPlaylistIO.build(stations))
+            putText(zos, "playlist.m3u", QyfmBackupArchive.buildPlaylist(stations, stationLogoEntries))
+            putText(zos, "order.txt", stations.joinToString("\n") { it.id } + "\n")
             putText(zos, "settings.json", settingsToJson(settings))
+            putText(zos, "settings.properties", QyfmBackupArchive.settingsToProperties(settings))
 
             logoEntries.forEach { (localPath, entryName) ->
                 val file = File(localPath)
@@ -101,19 +112,34 @@ object BackupManager {
     fun restoreBackup(context: Context, zipFile: File): RestoreResult {
         val entries = readZipEntries(zipFile)
 
-        val playlistText = entries["playlist.json"]?.toString(Charsets.UTF_8)
-            ?: return RestoreResult(emptyList(), emptyMap())
-
-        val stations = runCatching {
-            json.decodeFromString<List<RadioStation>>(playlistText)
-        }.getOrElse { return RestoreResult(emptyList(), emptyMap()) }
+        val playlistJson = findEntry(entries, "playlist.json")
+            ?.toString(Charsets.UTF_8)
+        val playlistM3u = findEntry(entries, "playlist.m3u")
+            ?.toString(Charsets.UTF_8)
+            ?: findEntry(entries, "playlist.m3u8")?.toString(Charsets.UTF_8)
+        val stations = when {
+            playlistM3u != null && QyfmBackupArchive.isQyfmPlaylist(playlistM3u) ->
+                QyfmBackupArchive.parsePlaylist(playlistM3u)
+            playlistJson != null ->
+                runCatching {
+                    json.decodeFromString<List<RadioStation>>(playlistJson)
+                }.getOrElse {
+                    playlistM3u?.let(QyfmBackupArchive::parsePlaylist).orEmpty()
+                }
+            playlistM3u != null -> QyfmBackupArchive.parsePlaylist(playlistM3u)
+            else -> return RestoreResult(emptyList(), emptyMap())
+        }
+        if (stations.isEmpty()) return RestoreResult(emptyList(), emptyMap())
 
         val logoDir = File(context.filesDir, "station_logos").apply { mkdirs() }
         val restoredWithIcons = stations.map { station ->
             val favicon = station.favicon
             if (!favicon.isNullOrBlank() && favicon.startsWith("logo:")) {
                 val name = favicon.removePrefix("logo:")
-                val bytes = entries["logos/$name"]
+                val bytes = findEntry(entries, "logos/$name")
+                    ?: entries.entries.firstOrNull {
+                        it.key.substringAfterLast('/').equals(File(name).name, ignoreCase = true)
+                    }?.value
                 if (bytes != null) {
                     val target = File(logoDir, File(name).name)
                     target.outputStream().use { it.write(bytes) }
@@ -125,7 +151,15 @@ object BackupManager {
                 station
             }
         }
-        val orderedIds = entries["manifest.json"]
+        val orderedIds = findEntry(entries, "order.txt")
+            ?.toString(Charsets.UTF_8)
+            ?.lineSequence()
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.toList()
+            .orEmpty()
+            .ifEmpty {
+                findEntry(entries, "manifest.json")
             ?.toString(Charsets.UTF_8)
             ?.let { text ->
                 runCatching {
@@ -138,10 +172,16 @@ object BackupManager {
                 }.getOrDefault(emptyList())
             }
             .orEmpty()
+            }
         val restoredStations = PlaylistOrderPolicy.apply(restoredWithIcons, orderedIds)
 
-        val settings = entries["settings.json"]?.toString(Charsets.UTF_8)
-            ?.let { runCatching { jsonToSettings(it) }.getOrDefault(emptyMap()) }
+        val settings = findEntry(entries, "settings.properties")
+            ?.toString(Charsets.UTF_8)
+            ?.let(QyfmBackupArchive::propertiesToSettings)
+            ?.takeIf { it.isNotEmpty() }
+            ?: findEntry(entries, "settings.json")
+                ?.toString(Charsets.UTF_8)
+                ?.let { runCatching { jsonToSettings(it) }.getOrDefault(emptyMap()) }
             ?: emptyMap()
 
         return RestoreResult(restoredStations, settings)
@@ -171,11 +211,22 @@ object BackupManager {
 
     private fun isValidEntry(name: String): Boolean {
         if (name.startsWith("/") || name.contains("..")) return false
-        return name == "manifest.json" ||
-                name == "playlist.json" ||
-                name == "playlist.m3u" ||
-                name == "settings.json" ||
-                name.startsWith("logos/")
+        val baseName = name.substringAfterLast('/')
+        return baseName == "manifest.json" ||
+                baseName == "playlist.json" ||
+                baseName == "playlist.m3u" ||
+                baseName == "playlist.m3u8" ||
+                baseName == "settings.json" ||
+                baseName == "settings.properties" ||
+                baseName == "order.txt" ||
+                name.split('/').any { it.equals("logos", ignoreCase = true) }
+    }
+
+    private fun findEntry(entries: Map<String, ByteArray>, name: String): ByteArray? {
+        entries[name]?.let { return it }
+        return entries.entries.firstOrNull {
+            it.key.substringAfterLast('/').equals(name.substringAfterLast('/'), ignoreCase = true)
+        }?.value
     }
 
     private fun putText(zos: ZipOutputStream, name: String, text: String) {

@@ -10,6 +10,8 @@ import com.dragon.fm.data.api.IpLocationService
 import com.dragon.fm.data.api.RadioBrowserApi
 import com.dragon.fm.data.local.FavoritesRepository
 import com.dragon.fm.data.local.BackupManager
+import com.dragon.fm.data.local.BluetoothBinding
+import com.dragon.fm.data.local.BluetoothBindingsStore
 import com.dragon.fm.data.local.M3uPlaylistIO
 import com.dragon.fm.data.local.PresetsData
 import com.dragon.fm.data.local.DedicatedSourceManager
@@ -458,6 +460,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         com.dragon.fm.player.DragonMediaSessionService.onSkipNextListener = {
             viewModelScope.launch {
                 nextStation()
+            }
+        }
+        DragonRadioPlayer.onBoundBluetoothAutoPlayRequest = {
+            viewModelScope.launch {
+                val list = _playlist.value
+                if (list.isNotEmpty()) {
+                    playStationAtIndex(_currentIndex.value.coerceIn(0, list.lastIndex))
+                }
             }
         }
 
@@ -2341,6 +2351,67 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         DragonRadioPlayer.pauseOnHeadsetUnplug = enabled
     }
 
+    private val _pauseOnBluetoothDisconnect =
+        MutableStateFlow(prefs.getBoolean("pref_pause_on_bluetooth_disconnect", true))
+    val pauseOnBluetoothDisconnect: StateFlow<Boolean> = _pauseOnBluetoothDisconnect.asStateFlow()
+
+    fun setPauseOnBluetoothDisconnect(enabled: Boolean) {
+        _pauseOnBluetoothDisconnect.value = enabled
+        prefs.edit().putBoolean("pref_pause_on_bluetooth_disconnect", enabled).apply()
+        DragonRadioPlayer.pauseOnBluetoothDisconnect = enabled
+    }
+
+    private val _autoResumeBluetooth =
+        MutableStateFlow(prefs.getBoolean("pref_auto_resume_bluetooth", true))
+    val autoResumeBluetooth: StateFlow<Boolean> = _autoResumeBluetooth.asStateFlow()
+
+    fun setAutoResumeBluetooth(enabled: Boolean) {
+        _autoResumeBluetooth.value = enabled
+        prefs.edit().putBoolean("pref_auto_resume_bluetooth", enabled).apply()
+        DragonRadioPlayer.autoResumeOnBluetoothReconnect = enabled
+    }
+
+    private val _autoPlayOnBluetoothConnect =
+        MutableStateFlow(prefs.getBoolean("pref_auto_play_on_bluetooth_connect", true))
+    val autoPlayOnBluetoothConnect: StateFlow<Boolean> = _autoPlayOnBluetoothConnect.asStateFlow()
+
+    fun setAutoPlayOnBluetoothConnect(enabled: Boolean) {
+        _autoPlayOnBluetoothConnect.value = enabled
+        prefs.edit().putBoolean("pref_auto_play_on_bluetooth_connect", enabled).apply()
+        DragonRadioPlayer.autoPlayOnBluetoothConnect = enabled
+    }
+
+    private val _bluetoothResumeWindow =
+        MutableStateFlow(prefs.getInt("pref_bluetooth_resume_window_minutes", 120).coerceIn(5, 1440))
+    val bluetoothResumeWindow: StateFlow<Int> = _bluetoothResumeWindow.asStateFlow()
+
+    fun setBluetoothResumeWindow(minutes: Int) {
+        val safe = minutes.coerceIn(5, 1440)
+        _bluetoothResumeWindow.value = safe
+        prefs.edit().putInt("pref_bluetooth_resume_window_minutes", safe).apply()
+        DragonRadioPlayer.bluetoothResumeWindowMs = safe * 60_000L
+    }
+
+    private val _bluetoothBindings = MutableStateFlow(BluetoothBindingsStore.load(prefs))
+    val bluetoothBindings: StateFlow<List<BluetoothBinding>> = _bluetoothBindings.asStateFlow()
+    private val _pendingBluetoothBinding =
+        MutableStateFlow(BluetoothBindingsStore.pending(prefs))
+    val pendingBluetoothBinding: StateFlow<BluetoothBinding?> = _pendingBluetoothBinding.asStateFlow()
+
+    fun setBluetoothBindingAutoPlay(deviceId: String, enabled: Boolean) {
+        _bluetoothBindings.value = BluetoothBindingsStore.setAutoPlay(prefs, deviceId, enabled)
+    }
+
+    fun removeBluetoothBinding(deviceId: String) {
+        _bluetoothBindings.value = BluetoothBindingsStore.remove(prefs, deviceId)
+        _pendingBluetoothBinding.value = BluetoothBindingsStore.pending(prefs)
+    }
+
+    fun refreshBluetoothBindings() {
+        _bluetoothBindings.value = BluetoothBindingsStore.load(prefs)
+        _pendingBluetoothBinding.value = BluetoothBindingsStore.pending(prefs)
+    }
+
     /** 更新电台台标（从相册选择图片后复制到应用私有目录） */
     fun updateStationLogo(stationId: String, uri: Uri) {
         val app = getApplication<Application>()
@@ -2407,7 +2478,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** 把搜索结果中的电台加入播放主界面列表 */
     fun addStationToPlaylist(station: RadioStation, playNow: Boolean = false) {
         val list = _playlist.value
-        val existingIndex = list.indexOfFirst { it.id == station.id }
+        val stationUrl = station.playUrl.trim()
+        val existingIndex = list.indexOfFirst {
+            it.id == station.id || (stationUrl.isNotBlank() && it.playUrl.trim() == stationUrl)
+        }
         if (existingIndex >= 0) {
             if (playNow) playStationAtIndex(existingIndex) else showToast("该电台已在播放列表中")
             return
@@ -2548,7 +2622,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun settingsSnapshot(): Map<String, Any?> =
-        BackupManager.SETTINGS_KEYS.associateWith { prefs.all[it] }
+        BackupManager.SETTINGS_KEYS.associateWith { prefs.all[it] } + mapOf(
+            "pref_last_station_id" to playerState.value.currentStation?.id
+        )
 
     /** 打包播放列表 + 设置 + 本地台标 */
     fun buildBackupZip(): File? = try {
@@ -2565,7 +2641,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             favoritesRepo.replaceCustomStations(result.stations)
             applyRestoredSettings(result.settings)
             if (result.stations.isNotEmpty()) {
-                if (_isAutoPlayOnLaunch.value) playStationAtIndex(0) else prepareStationAtIndex(0)
+                val lastStationId = result.settings["pref_last_station_id"]?.toString()
+                val restoredIndex = result.stations.indexOfFirst { it.id == lastStationId }
+                    .takeIf { it >= 0 }
+                    ?: 0
+                if (_isAutoPlayOnLaunch.value) {
+                    playStationAtIndex(restoredIndex)
+                } else {
+                    prepareStationAtIndex(restoredIndex)
+                }
             } else {
                 _currentIndex.value = 0
                 player.pause()
@@ -2582,6 +2666,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             else -> null
         }
         fun text(key: String): String? = settings[key]?.toString()
+        fun int(key: String): Int? = when (val v = settings[key]) {
+            is Number -> v.toInt()
+            is String -> v.toIntOrNull()
+            else -> null
+        }
 
         text("pref_simple_theme_id")?.let { setSimpleThemeId(it) }
         bool("pref_dynamic_color")?.let { setDynamicColor(it) }
@@ -2594,13 +2683,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         bool("pref_fast_start")?.let { setFastStart(it) }
         bool("pref_large_buffer")?.let { setLargeBuffer(it) }
         bool("pref_pause_on_unplug")?.let { setPauseOnUnplug(it) }
+        bool("pref_pause_on_bluetooth_disconnect")?.let { setPauseOnBluetoothDisconnect(it) }
+        bool("pref_auto_resume_bluetooth")?.let { setAutoResumeBluetooth(it) }
+        bool("pref_auto_play_on_bluetooth_connect")?.let { setAutoPlayOnBluetoothConnect(it) }
+        int("pref_bluetooth_resume_window_minutes")?.let { setBluetoothResumeWindow(it) }
         bool("pref_auto_update_enabled")?.let { setAutoUpdateEnabled(it) }
 
         prefs.edit().apply {
+            text("pref_bluetooth_bindings")?.let {
+                putString("pref_bluetooth_bindings", it)
+                remove("pref_bluetooth_pending_binding")
+            }
             text("pref_webdav_url")?.let { putString("pref_webdav_url", it) }
             text("pref_webdav_user")?.let { putString("pref_webdav_user", it) }
             text("pref_webdav_file")?.let { putString("pref_webdav_file", it) }
         }.apply()
+        _bluetoothBindings.value = BluetoothBindingsStore.load(prefs)
+        _pendingBluetoothBinding.value = BluetoothBindingsStore.pending(prefs)
     }
 
     fun deleteRecordedFile(file: RecordedFile) {

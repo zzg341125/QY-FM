@@ -53,6 +53,7 @@ import com.dragon.fm.ui.screens.LibraryScreen
 import com.dragon.fm.ui.screens.RadarExploreScreen
 import com.dragon.fm.ui.screens.SettingsScreen
 import com.dragon.fm.ui.screens.SimpleHomeScreen
+import com.dragon.fm.ui.screens.SimpleSettingsScreen
 import com.dragon.fm.ui.screens.SleepModeOverlay
 import com.dragon.fm.ui.screens.StudioDrawerSheet
 import com.dragon.fm.ui.theme.DragonFMTheme
@@ -337,7 +338,7 @@ fun DragonAppContent(viewModel: MainViewModel) {
                     )
                 }
                 ScreenRoute.SETTINGS -> {
-                    SettingsScreen(
+                    SimpleSettingsScreen(
                         viewModel = viewModel,
                         onBack = { currentScreen = ScreenRoute.LIBRARY }
                     )

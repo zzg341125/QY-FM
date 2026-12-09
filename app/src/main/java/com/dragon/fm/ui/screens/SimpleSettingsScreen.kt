@@ -41,7 +41,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.CloudUpload
-import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Opacity
@@ -78,12 +78,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.dragon.fm.data.api.WebDavManager
+import com.dragon.fm.data.local.BluetoothBinding
 import com.dragon.fm.data.model.PlaybackStatus
 import com.dragon.fm.data.model.RadioStation
 import com.dragon.fm.data.model.UpdateCheckResult
@@ -107,18 +107,24 @@ fun SimpleSettingsScreen(
     val context = LocalContext.current
     val playlist by viewModel.playlist.collectAsState()
     val settingsListState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
 
     val themeId by viewModel.simpleThemeId.collectAsState()
     val dynamicColor by viewModel.dynamicColor.collectAsState()
     val transparentUi by viewModel.transparentUi.collectAsState()
     val clickStationToPlay by viewModel.clickStationToPlay.collectAsState()
-    val largeBuffer by viewModel.largeBuffer.collectAsState()
     val editStationEnabled by viewModel.editStationEnabled.collectAsState()
     val editStreamUrlEnabled by viewModel.editStreamUrlEnabled.collectAsState()
     val autoPlayOnLaunch by viewModel.isAutoPlayOnLaunch.collectAsState()
     val playbackMemory by viewModel.playbackMemory.collectAsState()
     val fastStart by viewModel.fastStart.collectAsState()
     val pauseOnUnplug by viewModel.pauseOnUnplug.collectAsState()
+    val pauseOnBluetoothDisconnect by viewModel.pauseOnBluetoothDisconnect.collectAsState()
+    val autoResumeBluetooth by viewModel.autoResumeBluetooth.collectAsState()
+    val autoPlayOnBluetoothConnect by viewModel.autoPlayOnBluetoothConnect.collectAsState()
+    val bluetoothResumeWindow by viewModel.bluetoothResumeWindow.collectAsState()
+    val bluetoothBindings by viewModel.bluetoothBindings.collectAsState()
+    val pendingBluetoothBinding by viewModel.pendingBluetoothBinding.collectAsState()
     val autoUpdateEnabled by viewModel.autoUpdateEnabled.collectAsState()
     val updateCheckResult by viewModel.updateCheckResult.collectAsState()
 
@@ -132,6 +138,8 @@ fun SimpleSettingsScreen(
     var query by remember { mutableStateOf("") }
     var showThemeDialog by remember { mutableStateOf(false) }
     var showWebDavDialog by remember { mutableStateOf(false) }
+    var showBluetoothBindingsDialog by remember { mutableStateOf(false) }
+    var showResumeWindowDialog by remember { mutableStateOf(false) }
     var bluetoothPermissionGranted by remember {
         mutableStateOf(
             Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
@@ -177,6 +185,12 @@ fun SimpleSettingsScreen(
         }
     }
 
+    LaunchedEffect(showBluetoothBindingsDialog) {
+        if (showBluetoothBindingsDialog) {
+            viewModel.refreshBluetoothBindings()
+        }
+    }
+
     val importM3uLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
@@ -200,12 +214,12 @@ fun SimpleSettingsScreen(
     }
 
     val backupLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json")
+        ActivityResultContracts.CreateDocument("application/zip")
     ) { uri: Uri? ->
         if (uri != null) {
-            val json = viewModel.buildBackupJson()
-            val ok = json != null && writeTextToUri(context, uri, json)
-            Toast.makeText(context, if (ok) "电台已备份" else "备份失败", Toast.LENGTH_SHORT).show()
+            val file = viewModel.buildBackupZip()
+            val ok = file != null && writeBytesToUri(context, uri, file.readBytes())
+            Toast.makeText(context, if (ok) "ZIP 备份已保存" else "ZIP 备份失败", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -213,16 +227,25 @@ fun SimpleSettingsScreen(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            val count = viewModel.restoreFromBackupJson(readTextFromUri(context, uri))
-            Toast.makeText(
-                context,
-                when {
-                    count > 0 -> "已恢复 $count 个电台"
-                    count == 0 -> "备份文件为空"
-                    else -> "备份文件格式不正确"
-                },
-                Toast.LENGTH_SHORT
-            ).show()
+            scope.launch {
+                val temp = File(context.cacheDir, "qyfm-restore-${System.currentTimeMillis()}.zip")
+                val copied = runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        temp.outputStream().use { output -> input.copyTo(output) }
+                    } != null
+                }.getOrDefault(false)
+                val count = if (copied) viewModel.restoreBackupZip(temp) else -1
+                temp.delete()
+                Toast.makeText(
+                    context,
+                    when {
+                        count > 0 -> "已从 ZIP 恢复 $count 个电台"
+                        count == 0 -> "备份中没有电台"
+                        else -> "ZIP 备份格式不正确"
+                    },
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
         }
     }
 
@@ -273,7 +296,7 @@ fun SimpleSettingsScreen(
                 )
             }
 
-            item { SettingsSectionTitle("常规", colors) }
+            item { SettingsSectionTitle("外观", colors) }
 
             item {
                 SettingsActionRow(
@@ -288,7 +311,7 @@ fun SimpleSettingsScreen(
                 SettingsSwitchRow(
                     icon = Icons.Outlined.Palette,
                     title = "动态颜色",
-                    subtitle = "用户界面元素使用系统强调色。",
+                    subtitle = "用户界面元素使用当前主题强调色。",
                     checked = dynamicColor,
                     colors = colors,
                     onCheckedChange = { viewModel.setDynamicColor(it) }
@@ -297,18 +320,21 @@ fun SimpleSettingsScreen(
             item {
                 SettingsSwitchRow(
                     icon = Icons.Outlined.Opacity,
-                    title = "用户界面透明效果",
-                    subtitle = "滚动时播放控件保持不透明。",
+                    title = "透明效果",
+                    subtitle = "播放控件采用半透明背景。",
                     checked = transparentUi,
                     colors = colors,
                     onCheckedChange = { viewModel.setTransparentUi(it) }
                 )
             }
+            item { SettingsDivider(colors) }
+            item { SettingsSectionTitle("播放与操作", colors) }
+
             item {
                 SettingsSwitchRow(
                     icon = Icons.Outlined.PlayCircle,
                     title = "点击广播电台",
-                    subtitle = "点击广播电台任意部位开始收听。",
+                    subtitle = "点击电台任意部位开始收听。",
                     checked = clickStationToPlay,
                     colors = colors,
                     onCheckedChange = { viewModel.setClickStationToPlay(it) }
@@ -334,87 +360,11 @@ fun SimpleSettingsScreen(
                     onCheckedChange = { viewModel.setPlaybackMemory(it) }
                 )
             }
-
-            item { SettingsDivider(colors) }
-            item { SettingsSectionTitle("维护", colors) }
-
-            item {
-                SettingsActionRow(
-                    icon = Icons.Outlined.Image,
-                    title = "更新电台图标",
-                    subtitle = "重新加载所有电台的最新图标。",
-                    colors = colors,
-                    onClick = { viewModel.refreshStationIcons() }
-                )
-            }
-            item {
-                SettingsActionRow(
-                    icon = Icons.Outlined.PlaylistPlay,
-                    title = "导出 M3U",
-                    subtitle = "将您的广播电台保存到 M3U 播放列表——可被导入到其它播放器。",
-                    colors = colors,
-                    onClick = { exportM3uLauncher.launch("收音机_电台列表.m3u") }
-                )
-            }
-            item {
-                SettingsActionRow(
-                    icon = Icons.Outlined.PlaylistPlay,
-                    title = "导入 M3U",
-                    subtitle = "从 M3U / M3U8 播放列表恢复电台，导入后追加到播放主界面。",
-                    colors = colors,
-                    onClick = {
-                        importM3uLauncher.launch(
-                            arrayOf(
-                                "audio/x-mpegurl",
-                                "audio/mpegurl",
-                                "application/x-mpegurl",
-                                "text/plain",
-                                "*/*"
-                            )
-                        )
-                    }
-                )
-            }
-            item {
-                SettingsActionRow(
-                    icon = Icons.Outlined.FileDownload,
-                    title = "备份电台",
-                    subtitle = "将包括图标在内的广播电台收藏保存到设备存储中。",
-                    colors = colors,
-                    onClick = { backupLauncher.launch("LXFM_电台备份.json") }
-                )
-            }
-            item {
-                SettingsActionRow(
-                    icon = Icons.Outlined.Restore,
-                    title = "恢复电台",
-                    subtitle = "从本地备份中恢复广播电台收藏。现有电台将被替换。",
-                    colors = colors,
-                    onClick = {
-                        restoreLauncher.launch(
-                            arrayOf("application/json", "text/plain", "*/*")
-                        )
-                    }
-                )
-            }
-            item {
-                SettingsActionRow(
-                    icon = Icons.Outlined.CloudUpload,
-                    title = "在线备份 (WebDAV)",
-                    subtitle = "备份播放列表、上下顺序、设置与台标；恢复后保持原顺序。",
-                    colors = colors,
-                    onClick = { showWebDavDialog = true }
-                )
-            }
-
-            item { SettingsDivider(colors) }
-            item { SettingsSectionTitle("高级", colors) }
-
             item {
                 SettingsSwitchRow(
                     icon = Icons.Outlined.Tune,
                     title = "0.25s 极速起播优化",
-                    subtitle = "使用 0.25 秒快速起播缓冲，牺牲少量稳定性换取秒开体验（重启应用后生效）。",
+                    subtitle = "采用 0.25 秒低水位快速起播，开启后重启应用生效。",
                     checked = fastStart,
                     colors = colors,
                     onCheckedChange = { viewModel.setFastStart(it) }
@@ -422,19 +372,9 @@ fun SimpleSettingsScreen(
             }
             item {
                 SettingsSwitchRow(
-                    icon = Icons.Outlined.Tune,
-                    title = "使用更大缓冲",
-                    subtitle = "使用更大的缓冲大小播放电台流媒体（重启应用后生效）。",
-                    checked = largeBuffer,
-                    colors = colors,
-                    onCheckedChange = { viewModel.setLargeBuffer(it) }
-                )
-            }
-            item {
-                SettingsSwitchRow(
                     icon = Icons.Outlined.Edit,
                     title = "编辑电台",
-                    subtitle = "开启后可长按编辑、拖动排序或左滑删除；关闭后禁止这些操作。",
+                    subtitle = "开启后左滑显示编辑和删除，长按拖动排序。",
                     checked = editStationEnabled,
                     colors = colors,
                     onCheckedChange = { viewModel.setEditStationEnabled(it) }
@@ -451,6 +391,10 @@ fun SimpleSettingsScreen(
                     onCheckedChange = { viewModel.setEditStreamUrlEnabled(it) }
                 )
             }
+
+            item { SettingsDivider(colors) }
+            item { SettingsSectionTitle("蓝牙与耳机", colors) }
+
             item {
                 SettingsActionRow(
                     icon = Icons.Outlined.Link,
@@ -471,10 +415,23 @@ fun SimpleSettingsScreen(
                 )
             }
             item {
+                SettingsActionRow(
+                    icon = Icons.Outlined.Link,
+                    title = "已绑定蓝牙设备（最多 3 个）",
+                    subtitle = if (bluetoothBindings.isEmpty()) {
+                        "连接一次蓝牙音频设备后自动记录。"
+                    } else {
+                        bluetoothBindings.joinToString("、") { it.deviceName }
+                    },
+                    colors = colors,
+                    onClick = { showBluetoothBindingsDialog = true }
+                )
+            }
+            item {
                 SettingsSwitchRow(
                     icon = Icons.Outlined.Link,
-                    title = "拔出耳机自动暂停",
-                    subtitle = "拔出耳机或断开蓝牙时自动暂停播放，避免外放打扰。",
+                    title = "有线耳机断开自动暂停",
+                    subtitle = "拔出有线耳机时自动暂停，避免突然外放。",
                     checked = pauseOnUnplug,
                     colors = colors,
                     onCheckedChange = { enabled ->
@@ -489,9 +446,107 @@ fun SimpleSettingsScreen(
                     }
                 )
             }
+            item {
+                SettingsSwitchRow(
+                    icon = Icons.Outlined.Link,
+                    title = "蓝牙断开立即停止",
+                    subtitle = "蓝牙音频断开时停止播放，避免切到扬声器外放。",
+                    checked = pauseOnBluetoothDisconnect,
+                    colors = colors,
+                    onCheckedChange = { viewModel.setPauseOnBluetoothDisconnect(it) }
+                )
+            }
+            item {
+                SettingsSwitchRow(
+                    icon = Icons.Outlined.PlayCircle,
+                    title = "蓝牙自动播放总开关",
+                    subtitle = "开启后，已单独勾选“连接后自动播放”的设备会启动收音机。",
+                    checked = autoPlayOnBluetoothConnect,
+                    colors = colors,
+                    onCheckedChange = { viewModel.setAutoPlayOnBluetoothConnect(it) }
+                )
+            }
+            item {
+                SettingsSwitchRow(
+                    icon = Icons.Outlined.Restore,
+                    title = "蓝牙重连自动续播",
+                    subtitle = "同一设备在 $bluetoothResumeWindow 分钟内重连时自动续播。",
+                    checked = autoResumeBluetooth,
+                    colors = colors,
+                    onCheckedChange = { viewModel.setAutoResumeBluetooth(it) }
+                )
+            }
+            item {
+                SettingsActionRow(
+                    icon = Icons.Outlined.Tune,
+                    title = "蓝牙续播窗口",
+                    subtitle = "$bluetoothResumeWindow 分钟 · 点击修改",
+                    colors = colors,
+                    onClick = { showResumeWindowDialog = true }
+                )
+            }
 
             item { SettingsDivider(colors) }
-            item { SettingsSectionTitle("关于", colors) }
+            item { SettingsSectionTitle("备份与更新", colors) }
+            item {
+                SettingsActionRow(
+                    icon = Icons.Outlined.PlaylistPlay,
+                    title = "导出 M3U",
+                    subtitle = "保存为可被其它播放器导入的 M3U 列表。",
+                    colors = colors,
+                    onClick = { exportM3uLauncher.launch("收音机_电台列表.m3u") }
+                )
+            }
+            item {
+                SettingsActionRow(
+                    icon = Icons.Outlined.PlaylistPlay,
+                    title = "导入 M3U",
+                    subtitle = "从 M3U / M3U8 播放列表追加电台。",
+                    colors = colors,
+                    onClick = {
+                        importM3uLauncher.launch(
+                            arrayOf(
+                                "audio/x-mpegurl",
+                                "audio/mpegurl",
+                                "application/x-mpegurl",
+                                "text/plain",
+                                "*/*"
+                            )
+                        )
+                    }
+                )
+            }
+            item {
+                SettingsActionRow(
+                    icon = Icons.Outlined.FileDownload,
+                    title = "备份到本地",
+                    subtitle = "生成含 M3U、台标、顺序和设置的 ZIP。",
+                    colors = colors,
+                    onClick = { backupLauncher.launch("QYFM_备份.zip") }
+                )
+            }
+            item {
+                SettingsActionRow(
+                    icon = Icons.Outlined.Restore,
+                    title = "从本地恢复",
+                    subtitle = "恢复 QYFM ZIP 或旧版 v1.0.8 ZIP。",
+                    colors = colors,
+                    onClick = {
+                        restoreLauncher.launch(
+                            arrayOf("application/zip", "application/octet-stream", "*/*")
+                        )
+                    }
+                )
+            }
+            item {
+                SettingsActionRow(
+                    icon = Icons.Outlined.CloudUpload,
+                    title = "在线备份 (WebDAV)",
+                    subtitle = "ZIP 版本备份，可选择任意云端版本恢复。",
+                    colors = colors,
+                    onClick = { showWebDavDialog = true }
+                )
+            }
             item {
                 SettingsActionRow(
                     icon = Icons.Outlined.Restore,
@@ -612,6 +667,96 @@ fun SimpleSettingsScreen(
         )
     }
 
+    if (showBluetoothBindingsDialog) {
+        AlertDialog(
+            onDismissRequest = { showBluetoothBindingsDialog = false },
+            containerColor = colors.fieldBg,
+            shape = RoundedCornerShape(22.dp),
+            title = { Text("已绑定蓝牙设备", color = colors.textPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    repeat(3) { slot ->
+                        val binding = bluetoothBindings.getOrNull(slot)
+                        if (binding == null) {
+                            Text(
+                                text = "蓝牙设备 ${slot + 1} · 连接一次后自动记录",
+                                color = colors.textSecondary,
+                                fontSize = 14.sp,
+                                modifier = Modifier.padding(vertical = 12.dp)
+                            )
+                        } else {
+                            BluetoothBindingRow(
+                                binding = binding,
+                                colors = colors,
+                                onAutoPlayChange = {
+                                    viewModel.setBluetoothBindingAutoPlay(binding.deviceId, it)
+                                },
+                                onDelete = {
+                                    viewModel.removeBluetoothBinding(binding.deviceId)
+                                }
+                            )
+                        }
+                    }
+                    pendingBluetoothBinding?.let { pending ->
+                        Text(
+                            text = "待绑定：${pending.deviceName}\n已有 3 个绑定；删除任意一条后会自动补入。",
+                            color = Color(0xFFE8A23A),
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                            modifier = Modifier.padding(vertical = 10.dp)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showBluetoothBindingsDialog = false }) {
+                    Text("关闭", color = colors.playButton, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+
+    if (showResumeWindowDialog) {
+        AlertDialog(
+            onDismissRequest = { showResumeWindowDialog = false },
+            containerColor = colors.fieldBg,
+            shape = RoundedCornerShape(22.dp),
+            title = { Text("蓝牙续播窗口", color = colors.textPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    listOf(15, 30, 60, 120, 240, 480).forEach { minutes ->
+                        TextButton(
+                            onClick = {
+                                viewModel.setBluetoothResumeWindow(minutes)
+                                showResumeWindowDialog = false
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "${minutes} 分钟",
+                                color = if (minutes == bluetoothResumeWindow) {
+                                    colors.playButton
+                                } else {
+                                    colors.textPrimary
+                                },
+                                fontWeight = if (minutes == bluetoothResumeWindow) {
+                                    FontWeight.Bold
+                                } else {
+                                    FontWeight.Normal
+                                }
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showResumeWindowDialog = false }) {
+                    Text("取消", color = colors.textSecondary)
+                }
+            }
+        )
+    }
+
     if (showWebDavDialog) {
         WebDavBackupDialog(
             viewModel = viewModel,
@@ -725,8 +870,10 @@ private fun SearchStationSection(
             )
         }
 
-        results.take(8).forEach { station ->
-            val alreadyAdded = playlist.any { it.id == station.id }
+        if (query.isNotBlank()) results.take(8).forEach { station ->
+            val alreadyAdded = playlist.any {
+                it.id == station.id || it.playUrl.trim() == station.playUrl.trim()
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -755,21 +902,56 @@ private fun SearchStationSection(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                Box(
+                Row(
                     modifier = Modifier
-                        .size(34.dp)
                         .clip(RoundedCornerShape(17.dp))
-                        .background(if (alreadyAdded) colors.divider else colors.playButton),
-                    contentAlignment = Alignment.Center
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         imageVector = if (alreadyAdded) Icons.Filled.Check else Icons.Filled.Add,
                         contentDescription = if (alreadyAdded) "已添加" else "添加",
-                        tint = if (alreadyAdded) colors.textSecondary else Color.White,
-                        modifier = Modifier.size(20.dp)
+                        tint = if (alreadyAdded) colors.textSecondary else colors.playButton,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = if (alreadyAdded) "已添加" else "添加",
+                        color = if (alreadyAdded) colors.textSecondary else colors.playButton,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun BluetoothBindingRow(
+    binding: BluetoothBinding,
+    colors: SimpleColors,
+    onAutoPlayChange: (Boolean) -> Unit,
+    onDelete: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(binding.deviceName, color = colors.textPrimary, fontWeight = FontWeight.Bold)
+            Text(binding.deviceId, color = colors.textSecondary, fontSize = 11.sp)
+            Text("连接后自动播放", color = colors.textSecondary, fontSize = 12.sp)
+        }
+        Switch(checked = binding.autoPlay, onCheckedChange = onAutoPlayChange)
+        IconButton(onClick = onDelete) {
+            Icon(
+                imageVector = Icons.Outlined.Delete,
+                contentDescription = "删除绑定",
+                tint = colors.textSecondary
+            )
         }
     }
 }
@@ -922,6 +1104,15 @@ private fun writeTextToUri(context: Context, uri: Uri, text: String): Boolean {
         context.contentResolver.openOutputStream(uri, "wt")?.use {
             it.write(text.toByteArray(Charsets.UTF_8))
         }
+        true
+    } catch (_: Exception) {
+        false
+    }
+}
+
+private fun writeBytesToUri(context: Context, uri: Uri, bytes: ByteArray): Boolean {
+    return try {
+        context.contentResolver.openOutputStream(uri, "wt")?.use { it.write(bytes) }
         true
     } catch (_: Exception) {
         false
